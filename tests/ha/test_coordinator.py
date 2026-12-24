@@ -4,21 +4,26 @@ from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta
 
+import pytest
 from homeassistant.config_entries import ConfigSubentryData
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers import issue_registry as ir
 from homeassistant.helpers.storage import Store
 from homeassistant.helpers.update_coordinator import UpdateFailed
 from homeassistant.util import dt as dt_util
+from payloads import fingrid_payload, fmi_payload
 from pytest_homeassistant_custom_component.common import MockConfigEntry
 from pytest_homeassistant_custom_component.test_util.aiohttp import AiohttpClientMocker
 
+from custom_components.wind_forecast_fi import models
 from custom_components.wind_forecast_fi.const import (
     CONF_API_KEY,
     CONF_GAP_FILL,
+    CONF_HORIZON_HOURS,
     CONF_PRIMARY,
     CONF_SECONDARY,
     DOMAIN,
+    ISSUE_KEY_REJECTED,
     ISSUE_SOURCE_STALE,
     STORAGE_VERSION,
     SUBENTRY_TYPE_COMBINED,
@@ -34,20 +39,10 @@ from custom_components.wind_forecast_fi.fingrid import FINGRID_DATA_URL
 from custom_components.wind_forecast_fi.fmi import FMI_FORECAST_URL
 from custom_components.wind_forecast_fi.models import ForecastPoint, points_to_storage
 
-_FINGRID_PAYLOAD = {
-    "data": [
-        {
-            "startTime": "2026-07-09T12:00:00.000Z",
-            "endTime": "2026-07-09T12:15:00.000Z",
-            "value": 900.0,
-        },
-        {
-            "startTime": "2026-07-09T12:15:00.000Z",
-            "endTime": "2026-07-09T12:30:00.000Z",
-            "value": 950.0,
-        },
-    ]
-}
+
+def _answer(mocker: AiohttpClientMocker, url: str, **reply) -> None:
+    mocker.clear_requests()
+    mocker.get(url, **reply)
 
 
 def _point(hour: int, value: float = 500.0) -> ForecastPoint:
@@ -102,7 +97,9 @@ async def test_successful_fetch_parses_trims_and_saves_snapshot(
     entry = _hub_with_fingrid(hass)
     subentry = _fingrid_subentry(entry)
     coordinator = FingridCoordinator(hass, entry, subentry)
-    aioclient_mock.get(FINGRID_DATA_URL, json=_FINGRID_PAYLOAD)
+    # From 14 h ago: the first 2 h are older than what is kept.
+    payload = fingrid_payload(dt_util.utcnow() - timedelta(hours=14), hours=14 + 72)
+    aioclient_mock.get(FINGRID_DATA_URL, json=payload)
 
     saved_snapshots: list[dict] = []
     coordinator._store.async_schedule_save = saved_snapshots.append  # type: ignore[method-assign]
@@ -110,12 +107,12 @@ async def test_successful_fetch_parses_trims_and_saves_snapshot(
     await coordinator.async_refresh()
 
     assert coordinator.last_update_success is True
-    assert [p.value_mw for p in coordinator.points] == [900.0, 950.0]
+    assert len(coordinator.points) == (12 + 72) * 4
     assert coordinator.last_successful_fetch == dt_util.utcnow()
 
     # A save was scheduled (debounced) with the trimmed points + fetch time.
     assert len(saved_snapshots) == 1
-    assert len(saved_snapshots[0]["points"]) == 2
+    assert len(saved_snapshots[0]["points"]) == (12 + 72) * 4
     assert (
         saved_snapshots[0]["last_successful_fetch"] == coordinator.last_successful_fetch.isoformat()
     )
@@ -125,7 +122,7 @@ async def test_successful_fetch_parses_trims_and_saves_snapshot(
     store: Store[dict] = Store(hass, STORAGE_VERSION, f"{DOMAIN}.{subentry.subentry_id}")
     saved = await store.async_load()
     assert saved is not None
-    assert len(saved["points"]) == 2
+    assert len(saved["points"]) == (12 + 72) * 4
     assert saved["last_successful_fetch"] is not None
 
 
@@ -222,7 +219,7 @@ async def test_repair_issue_created_after_prolonged_failure_and_cleared_on_recov
     coordinator = FingridCoordinator(hass, entry, subentry)
     issue_id = f"{ISSUE_SOURCE_STALE}_{subentry.subentry_id}"
     coordinator.last_successful_fetch = dt_util.utcnow() - timedelta(hours=1)
-    coordinator._points = [_point(9)]
+    coordinator._points = [_point(20)]
 
     aioclient_mock.get(FINGRID_DATA_URL, status=500)
     await coordinator.async_refresh()
@@ -235,10 +232,163 @@ async def test_repair_issue_created_after_prolonged_failure_and_cleared_on_recov
     await coordinator.async_refresh()
     assert ir.async_get(hass).async_get_issue(DOMAIN, issue_id) is not None
 
-    aioclient_mock.clear_requests()
-    aioclient_mock.get(FINGRID_DATA_URL, json=_FINGRID_PAYLOAD)
+    _answer(aioclient_mock, FINGRID_DATA_URL, json=fingrid_payload(dt_util.utcnow()))
     await coordinator.async_refresh()
     assert ir.async_get(hass).async_get_issue(DOMAIN, issue_id) is None
+
+
+# ── A reply is only good when it holds a forecast ────────────────────────────
+
+
+@pytest.mark.parametrize(
+    "empty", [{"data": []}, {"message": "maintenance"}, fingrid_payload(datetime(2026, 7, 9, 1), 5)]
+)
+async def test_an_empty_reply_keeps_the_forecast(
+    hass: HomeAssistant, aioclient_mock: AiohttpClientMocker, freezer, empty
+) -> None:
+    """HTTP 200 without a future value wiped the forecast and counted as a success."""
+    freezer.move_to("2026-07-09T10:00:00+00:00")
+    entry = _hub_with_fingrid(hass)
+    coordinator = FingridCoordinator(hass, entry, _fingrid_subentry(entry))
+    aioclient_mock.get(FINGRID_DATA_URL, json=fingrid_payload(dt_util.utcnow()))
+    await coordinator.async_refresh()
+    points, fetched_at = coordinator.points, coordinator.last_successful_fetch
+    saved: list[dict] = []
+    coordinator._store.async_schedule_save = saved.append  # type: ignore[method-assign]
+
+    freezer.tick(timedelta(hours=3))
+    _answer(aioclient_mock, FINGRID_DATA_URL, json=empty)
+    await coordinator.async_refresh()
+
+    assert coordinator.data == points
+    assert coordinator.last_successful_fetch == fetched_at
+    assert coordinator.failures == 1
+    assert coordinator.stale is True
+    assert saved == []
+
+
+async def test_an_empty_reply_without_a_cache_is_a_failed_update(
+    hass: HomeAssistant, aioclient_mock: AiohttpClientMocker
+) -> None:
+    entry = _hub_with_fmi(hass)
+    coordinator = FmiCoordinator(hass, entry, _fingrid_subentry(entry))
+    aioclient_mock.get(FMI_FORECAST_URL, json={"series": []})
+
+    await coordinator.async_refresh()
+
+    assert coordinator.last_update_success is False
+
+
+async def test_a_source_that_stops_renewing_its_forecast_gets_stale(
+    hass: HomeAssistant, aioclient_mock: AiohttpClientMocker, freezer
+) -> None:
+    """The download works, but it is the same file every time."""
+    freezer.move_to("2026-07-09T10:00:00+00:00")
+    entry = _hub_with_fmi(hass)
+    subentry = _fingrid_subentry(entry)
+    coordinator = FmiCoordinator(hass, entry, subentry)
+    issue_id = f"{ISSUE_SOURCE_STALE}_{subentry.subentry_id}"
+    aioclient_mock.get(FMI_FORECAST_URL, json=fmi_payload(dt_util.utcnow(), hours=60))
+
+    for hour in range(48):
+        await coordinator.async_refresh()
+        # 24 h ahead are enough, and 2 h without a good reply are not yet stale.
+        assert coordinator.stale is (hour > 36 + 2), hour
+        raised = ir.async_get(hass).async_get_issue(DOMAIN, issue_id) is not None
+        assert raised is (hour > 36 + 6), hour
+        freezer.tick(timedelta(hours=1))
+    assert len(coordinator.points) > 0  # still the best there is
+
+    _answer(aioclient_mock, FMI_FORECAST_URL, json=fmi_payload(dt_util.utcnow()))
+    await coordinator.async_refresh()
+    assert coordinator.stale is False
+    assert ir.async_get(hass).async_get_issue(DOMAIN, issue_id) is None
+
+
+async def test_a_shorter_reply_does_not_replace_a_longer_forecast(
+    hass: HomeAssistant, aioclient_mock: AiohttpClientMocker, freezer
+) -> None:
+    freezer.move_to("2026-07-09T10:00:00+00:00")
+    entry = _hub_with_fingrid(hass)
+    coordinator = FingridCoordinator(hass, entry, _fingrid_subentry(entry))
+    aioclient_mock.get(FINGRID_DATA_URL, json=fingrid_payload(dt_util.utcnow()))
+    await coordinator.async_refresh()
+
+    _answer(aioclient_mock, FINGRID_DATA_URL, json=fingrid_payload(dt_util.utcnow(), 5, 100.0))
+    await coordinator.async_refresh()
+    assert models.hours_ahead(coordinator.points, dt_util.utcnow()) == 72
+
+    # Later it is the better one, although still not good enough to count.
+    freezer.tick(timedelta(hours=70))
+    fetched_at = coordinator.last_successful_fetch
+    _answer(aioclient_mock, FINGRID_DATA_URL, json=fingrid_payload(dt_util.utcnow(), 5, 100.0))
+    await coordinator.async_refresh()
+    assert models.hours_ahead(coordinator.points, dt_util.utcnow()) == 5
+    assert coordinator.last_successful_fetch == fetched_at
+
+
+async def test_a_short_horizon_by_choice_is_not_stale(
+    hass: HomeAssistant, aioclient_mock: AiohttpClientMocker, freezer
+) -> None:
+    freezer.move_to("2026-07-09T10:00:00+00:00")
+    entry = _hub_with_fingrid(hass)
+    subentry = _fingrid_subentry(entry)
+    hass.config_entries.async_update_subentry(
+        entry, subentry, data={**subentry.data, CONF_HORIZON_HOURS: 24}
+    )
+    coordinator = FingridCoordinator(hass, entry, _fingrid_subentry(entry))
+    aioclient_mock.get(FINGRID_DATA_URL, json=fingrid_payload(dt_util.utcnow(), hours=23))
+
+    await coordinator.async_refresh()
+
+    assert coordinator.stale is False
+
+
+# ── A rejected key, and the log ──────────────────────────────────────────────
+
+
+async def test_a_rejected_key_gets_its_own_notice(
+    hass: HomeAssistant, aioclient_mock: AiohttpClientMocker, freezer
+) -> None:
+    freezer.move_to("2026-07-09T10:00:00+00:00")
+    entry = _hub_with_fingrid(hass)
+    subentry = _fingrid_subentry(entry)
+    coordinator = FingridCoordinator(hass, entry, subentry)
+    rejected = f"{ISSUE_KEY_REJECTED}_{subentry.subentry_id}"
+    stale = f"{ISSUE_SOURCE_STALE}_{subentry.subentry_id}"
+    issues = ir.async_get(hass)
+    aioclient_mock.get(FINGRID_DATA_URL, status=401)
+
+    await coordinator.async_refresh()
+    assert issues.async_get_issue(DOMAIN, rejected) is None  # may be a hiccup
+    freezer.tick(timedelta(hours=7))
+    await coordinator.async_refresh()
+    assert issues.async_get_issue(DOMAIN, rejected) is not None
+    assert issues.async_get_issue(DOMAIN, stale) is None  # one cause, one notice
+
+    _answer(aioclient_mock, FINGRID_DATA_URL, json=fingrid_payload(dt_util.utcnow()))
+    await coordinator.async_refresh()
+    assert issues.async_get_issue(DOMAIN, rejected) is None
+
+
+async def test_an_outage_is_logged_once(
+    hass: HomeAssistant, aioclient_mock: AiohttpClientMocker, freezer, caplog
+) -> None:
+    freezer.move_to("2026-07-09T10:00:00+00:00")
+    entry = _hub_with_fingrid(hass)
+    coordinator = FingridCoordinator(hass, entry, _fingrid_subentry(entry))
+    aioclient_mock.get(FINGRID_DATA_URL, json=fingrid_payload(dt_util.utcnow()))
+    await coordinator.async_refresh()
+    caplog.clear()
+
+    _answer(aioclient_mock, FINGRID_DATA_URL, status=500)
+    for _ in range(4):
+        await coordinator.async_refresh()
+    assert [r.levelname for r in caplog.records if r.levelname != "DEBUG"] == ["WARNING"]
+
+    _answer(aioclient_mock, FINGRID_DATA_URL, json=fingrid_payload(dt_util.utcnow()))
+    await coordinator.async_refresh()
+    assert [r.levelname for r in caplog.records if r.levelname != "DEBUG"] == ["WARNING", "INFO"]
 
 
 async def test_fmi_coordinator_fetch(
@@ -249,15 +399,12 @@ async def test_fmi_coordinator_fetch(
     entry = _hub_with_fmi(hass)
     subentry = _fingrid_subentry(entry)
     coordinator = FmiCoordinator(hass, entry, subentry)
-    aioclient_mock.get(
-        FMI_FORECAST_URL,
-        json={"series": [{"data": [[1783594800000.0, 1.0], [1783598400000.0, 1.2]]}]},
-    )
+    aioclient_mock.get(FMI_FORECAST_URL, json=fmi_payload(dt_util.utcnow()))
 
     await coordinator.async_refresh()
 
     assert coordinator.last_update_success is True
-    assert len(coordinator.points) == 2
+    assert len(coordinator.points) == 60
     assert coordinator.last_successful_fetch == datetime(2026, 7, 9, 12, tzinfo=UTC)
 
 

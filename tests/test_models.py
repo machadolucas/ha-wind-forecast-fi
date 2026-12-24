@@ -136,6 +136,24 @@ def test_next_24h_stats_avg_min_max_times():
     assert stats.max_time == T0
 
 
+def test_next_24h_average_weighs_every_bucket_by_its_length():
+    """Four quarter-hours and one full hour: the hour must count four times a quarter."""
+    quarter = timedelta(minutes=15)
+    points = [_pt(T0 + i * quarter, T0 + (i + 1) * quarter, 100.0) for i in range(4)]
+    points.append(_pt(T0 + timedelta(hours=1), T0 + timedelta(hours=2), 500.0))
+    stats = models.next_24h_stats(points, T0)
+    assert stats.avg_mw == 300.0
+    assert (stats.min_mw, stats.max_mw) == (100.0, 500.0)
+
+
+def test_next_24h_average_counts_only_the_part_inside_the_window():
+    points = [
+        _pt(T0 - timedelta(minutes=45), T0 + timedelta(minutes=15), 800.0),  # 15 min left
+        _pt(T0 + timedelta(minutes=15), T0 + timedelta(hours=1), 0.0),
+    ]
+    assert models.next_24h_stats(points, T0).avg_mw == 200.0
+
+
 def test_next_24h_stats_excludes_outside_window():
     points = [
         _pt(T0 - timedelta(hours=2), T0 - timedelta(hours=1), 100.0),  # past, excluded
@@ -151,6 +169,21 @@ def test_next_24h_stats_empty_returns_none():
     # nothing overlapping the window either
     points = [_pt(T0 - timedelta(hours=5), T0 - timedelta(hours=4), 1.0)]
     assert models.next_24h_stats(points, T0) is None
+
+
+# --------------------------------------------------------------------------- #
+# hours_ahead
+# --------------------------------------------------------------------------- #
+
+
+def test_hours_ahead_is_the_distance_to_the_last_end():
+    points = [_pt(T0 + timedelta(hours=h), T0 + timedelta(hours=h + 1), 1.0) for h in (5, 2, 0)]
+    assert models.hours_ahead(points, T0) == 6.0
+
+
+def test_hours_ahead_is_zero_once_the_forecast_has_ended():
+    assert models.hours_ahead([_pt(T0 - timedelta(hours=2), T0, 1.0)], T0) == 0.0
+    assert models.hours_ahead([], T0) == 0.0
 
 
 # --------------------------------------------------------------------------- #

@@ -7,6 +7,10 @@ Implements the plan's never-go-empty contract:
 - On a fetch failure, cached points (if any) are served unchanged — the
   coordinator stays "successful" — and ``UpdateFailed`` is only raised when
   there is truly nothing to serve.
+- A reply only counts as a success when it covers the next day. A source can
+  answer with an empty list, or with the same old file for days; ``stale`` and
+  the repair issue then work as for an outage. A shorter reply never replaces a
+  forecast that reaches further.
 - ``stale``/``last_successful_fetch`` are tracked independently of HA's
   ``last_update_success``, which is what drives the stale binary_sensor
   (added in a later phase) without flapping entity availability on every
@@ -42,11 +46,14 @@ from .const import (
     DEFAULT_STALE_AFTER_HOURS,
     DEFAULT_UPDATE_INTERVAL_MINUTES,
     DOMAIN,
+    ISSUE_KEY_REJECTED,
     ISSUE_SOURCE_STALE,
+    REJECTED_FETCHES,
     RETENTION_PAST_HOURS,
     STALE_REPAIR_FACTOR,
+    USEFUL_HOURS_AHEAD,
 )
-from .fingrid import FingridApiError, async_fetch_fingrid
+from .fingrid import FingridApiError, FingridAuthError, async_fetch_fingrid
 from .fmi import FmiApiError, async_fetch_fmi
 from .models import ForecastPoint
 from .persistence import ForecastStore
@@ -61,6 +68,8 @@ class SourceCoordinator(DataUpdateCoordinator[list[ForecastPoint]]):
     # Exceptions a subclass's ``_async_fetch`` may raise on a source failure;
     # anything else is a programming error and propagates normally.
     _fetch_errors: tuple[type[Exception], ...] = (TimeoutError,)
+    # The ones among them that mean the credentials were refused.
+    _auth_errors: tuple[type[Exception], ...] = ()
 
     def __init__(self, hass: HomeAssistant, entry: ConfigEntry, subentry: ConfigSubentry) -> None:
         data = subentry.data
@@ -74,9 +83,11 @@ class SourceCoordinator(DataUpdateCoordinator[list[ForecastPoint]]):
         )
         self.subentry = subentry
         self.stale_after_hours: float = data.get(CONF_STALE_AFTER_HOURS, DEFAULT_STALE_AFTER_HOURS)
+        self._useful_hours: float = USEFUL_HOURS_AHEAD
         self._points: list[ForecastPoint] = []
         self.last_successful_fetch: datetime | None = None
         self._failures = 0
+        self._rejected = 0
         self._store = ForecastStore(hass, subentry.subentry_id)
 
     @property
@@ -116,61 +127,86 @@ class SourceCoordinator(DataUpdateCoordinator[list[ForecastPoint]]):
         """Fetch fresh points from the source. Raise one of ``_fetch_errors``."""
 
     @callback
-    def _update_repair_issue(self) -> None:
-        """Raise/clear the per-source stale repair issue.
+    def _update_repair_issues(self) -> None:
+        """Raise/clear this source's repair issues; at most one of them is open.
 
-        Mirrors ``LoadSchedulerCoordinator._update_price_issue``: raised once a
-        source has been failing for at least ``stale_after_hours *
-        STALE_REPAIR_FACTOR`` with no successful fetch, cleared as soon as a
-        fetch succeeds (or before it's been failing long enough to matter).
+        ``source_stale`` comes once a source has gone ``stale_after_hours *
+        STALE_REPAIR_FACTOR`` without a successful fetch. A refused key needs an
+        action by the user and no waiting, so it has its own.
         """
-        issue_id = f"{ISSUE_SOURCE_STALE}_{self.subentry.subentry_id}"
+        rejected = self._rejected >= REJECTED_FETCHES
         threshold = timedelta(hours=self.stale_after_hours * STALE_REPAIR_FACTOR)
         long_stale = self.last_successful_fetch is None or (
             dt_util.utcnow() - self.last_successful_fetch > threshold
         )
-        if long_stale and self._failures > 0:
-            ir.async_create_issue(
-                self.hass,
-                DOMAIN,
-                issue_id,
-                is_fixable=False,
-                severity=ir.IssueSeverity.WARNING,
-                translation_key=ISSUE_SOURCE_STALE,
-                translation_placeholders={"source": self.subentry.title},
-            )
-        else:
-            ir.async_delete_issue(self.hass, DOMAIN, issue_id)
+        for key, active in (
+            (ISSUE_KEY_REJECTED, rejected),
+            (ISSUE_SOURCE_STALE, long_stale and self._failures > 0 and not rejected),
+        ):
+            issue_id = f"{key}_{self.subentry.subentry_id}"
+            if active:
+                ir.async_create_issue(
+                    self.hass,
+                    DOMAIN,
+                    issue_id,
+                    is_fixable=False,
+                    severity=ir.IssueSeverity.WARNING,
+                    translation_key=key,
+                    translation_placeholders={"source": self.subentry.title},
+                )
+            else:
+                ir.async_delete_issue(self.hass, DOMAIN, issue_id)
 
     async def _async_update_data(self) -> list[ForecastPoint]:
         try:
             fetched = await self._async_fetch()
         except self._fetch_errors as err:
-            self._failures += 1
-            self._update_repair_issue()
-            if self._points:
-                _LOGGER.warning(
-                    "%s fetch failed (%s); serving %d cached point(s)",
-                    self.source_kind,
-                    err,
-                    len(self._points),
-                )
-                return self._points
-            raise UpdateFailed(f"{self.source_kind} fetch failed and no cache: {err}") from err
+            if isinstance(err, self._auth_errors):
+                self._rejected += 1
+            self._note_failure(str(err))
+            if not self._points:
+                raise UpdateFailed(f"{self.source_kind} fetch failed and no cache: {err}") from err
+            return self._points
 
-        self._failures = 0
-        self.last_successful_fetch = dt_util.utcnow()
-        self._points = models.trim_past(
-            fetched, self.last_successful_fetch, timedelta(hours=RETENTION_PAST_HOURS)
-        )
-        self._update_repair_issue()
-        self._store.async_schedule_save(
-            {
-                "points": models.points_to_storage(self._points),
-                "last_successful_fetch": self.last_successful_fetch.isoformat(),
-            }
-        )
+        self._rejected = 0
+        now = dt_util.utcnow()
+        reach = models.hours_ahead(fetched, now)
+        useful = reach >= self._useful_hours
+        if useful:
+            if self._failures:
+                _LOGGER.info("%s delivers a forecast again", self.source_kind)
+            self._failures = 0
+            self.last_successful_fetch = now
+            self._update_repair_issues()
+        else:
+            self._note_failure(f"the forecast it sent ends {reach:.0f} h from now")
+        # An unchanged file is taken over again; a shorter one than we have isn't.
+        if useful or (reach and reach >= models.hours_ahead(self._points, now)):
+            self._points = models.trim_past(fetched, now, timedelta(hours=RETENTION_PAST_HOURS))
+            fetched_at = self.last_successful_fetch
+            self._store.async_schedule_save(
+                {
+                    "points": models.points_to_storage(self._points),
+                    "last_successful_fetch": fetched_at.isoformat() if fetched_at else None,
+                }
+            )
+        if not self._points:
+            raise UpdateFailed(f"{self.source_kind} sent no forecast and there is no cache")
         return self._points
+
+    @callback
+    def _note_failure(self, reason: str) -> None:
+        """Count a fetch without a usable forecast, and log only the first in a row."""
+        self._failures += 1
+        self._update_repair_issues()
+        if self._points:
+            _LOGGER.log(
+                logging.WARNING if self._failures == 1 else logging.DEBUG,
+                "No usable forecast from %s (%s); serving the last one, %d value(s)",
+                self.source_kind,
+                reason,
+                len(self._points),
+            )
 
 
 class FingridCoordinator(SourceCoordinator):
@@ -178,12 +214,15 @@ class FingridCoordinator(SourceCoordinator):
 
     source_kind = "fingrid"
     _fetch_errors = (FingridApiError, TimeoutError)
+    _auth_errors = (FingridAuthError,)
 
     def __init__(self, hass: HomeAssistant, entry: ConfigEntry, subentry: ConfigSubentry) -> None:
         super().__init__(hass, entry, subentry)
         self._api_key: str = subentry.data[CONF_API_KEY]
         self._lookback_hours: float = subentry.data.get(CONF_LOOKBACK_HOURS, DEFAULT_LOOKBACK_HOURS)
         self._horizon_hours: float = subentry.data.get(CONF_HORIZON_HOURS, DEFAULT_HORIZON_HOURS)
+        # Somebody who asks for one day only never gets a full day ahead.
+        self._useful_hours = min(USEFUL_HOURS_AHEAD, self._horizon_hours / 2)
 
     async def _async_fetch(self) -> list[ForecastPoint]:
         session = async_get_clientsession(self.hass)

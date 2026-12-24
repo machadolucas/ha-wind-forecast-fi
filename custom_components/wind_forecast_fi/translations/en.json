@@ -114,7 +114,11 @@
   "issues": {
     "source_stale": {
       "title": "Wind Forecast Finland: {source} forecast stale",
-      "description": "The {source} source hasn't fetched successfully in a while, so it's serving an old cached forecast (or none at all). Check connectivity/API key and the Home Assistant logs. This clears automatically once a fetch succeeds again."
+      "description": "The {source} source has not delivered a usable forecast for a while: it does not answer, or its data no longer covers the next day. The last forecast received is still shown, as far as it reaches. Check the connection and the Home Assistant log. This notice clears by itself."
+    },
+    "key_rejected": {
+      "title": "Wind Forecast Finland: {source} rejects the API key",
+      "description": "{source} refuses the API key, so there is no new forecast. The last one received is still shown, as far as it reaches. Check the key on Fingrid's open data portal, then enter it in Settings → Devices & services → Wind Forecast Finland → {source} → Reconfigure. This notice clears by itself."
     }
   },
   "entity": {

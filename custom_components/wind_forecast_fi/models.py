@@ -77,17 +77,27 @@ def current_value(points: list[ForecastPoint], now: datetime) -> float | None:
     return min(future, key=lambda p: p.start).value_mw
 
 
+def hours_ahead(points: list[ForecastPoint], now: datetime) -> float:
+    """How far the forecast still reaches; 0 once it has ended (or is empty)."""
+    end = max((p.end for p in points), default=now)
+    return max(0.0, (end - now).total_seconds() / 3600)
+
+
 def next_24h_stats(points: list[ForecastPoint], now: datetime) -> Next24hStats | None:
-    """Avg/min/max over points overlapping ``[now, now + 24h)``; ``None`` if none."""
+    """Avg/min/max over points overlapping ``[now, now + 24h)``; ``None`` if none.
+
+    The average goes by time: a combined view can hold quarter-hours and hours,
+    and the first and last bucket usually lie partly outside the window.
+    """
     horizon_end = now + timedelta(hours=24)
     window = [p for p in points if p.start < horizon_end and p.end > now]
     if not window:
         return None
-    values = [p.value_mw for p in window]
+    seconds = [(min(p.end, horizon_end) - max(p.start, now)).total_seconds() for p in window]
     min_point = min(window, key=lambda p: p.value_mw)
     max_point = max(window, key=lambda p: p.value_mw)
     return Next24hStats(
-        avg_mw=sum(values) / len(values),
+        avg_mw=sum(p.value_mw * s for p, s in zip(window, seconds, strict=True)) / sum(seconds),
         min_mw=min_point.value_mw,
         min_time=min_point.start,
         max_mw=max_point.value_mw,

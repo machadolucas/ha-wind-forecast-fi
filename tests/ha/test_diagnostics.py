@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+from datetime import UTC, datetime
+
 from homeassistant.components.diagnostics import REDACTED
 from homeassistant.config_entries import ConfigSubentryData
 from homeassistant.core import HomeAssistant
+from payloads import fingrid_payload
 from pytest_homeassistant_custom_component.common import MockConfigEntry
 from pytest_homeassistant_custom_component.test_util.aiohttp import AiohttpClientMocker
 
@@ -12,20 +15,7 @@ from custom_components.wind_forecast_fi.const import CONF_API_KEY, DOMAIN, SUBEN
 from custom_components.wind_forecast_fi.diagnostics import async_get_config_entry_diagnostics
 from custom_components.wind_forecast_fi.fingrid import FINGRID_DATA_URL
 
-_FINGRID_PAYLOAD = {
-    "data": [
-        {
-            "startTime": "2026-07-09T12:00:00.000Z",
-            "endTime": "2026-07-09T12:15:00.000Z",
-            "value": 900.0,
-        },
-        {
-            "startTime": "2026-07-09T12:15:00.000Z",
-            "endTime": "2026-07-09T12:30:00.000Z",
-            "value": 950.0,
-        },
-    ]
-}
+_FINGRID_PAYLOAD = fingrid_payload(datetime(2026, 7, 9, 12, tzinfo=UTC))
 
 
 async def test_diagnostics_redacts_api_key_and_reports_health(
@@ -64,7 +54,7 @@ async def test_diagnostics_redacts_api_key_and_reports_health(
     health = source["health"]
     assert health["stale"] is False
     assert health["failures"] == 0
-    assert health["n_points"] == 2
+    assert health["n_points"] == 72 * 4
     assert health["last_successful_fetch"] == "2026-07-09T12:00:00+00:00"
     assert health["horizon_start"] is not None
     assert health["horizon_end"] is not None

@@ -8,11 +8,15 @@ listener.
 
 from __future__ import annotations
 
+import asyncio
+from datetime import UTC, datetime
 from types import MappingProxyType
+from unittest.mock import patch
 
 from homeassistant.config_entries import ConfigEntryState, ConfigSubentry, ConfigSubentryData
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers import entity_registry as er
+from payloads import fingrid_payload, fmi_payload
 from pytest_homeassistant_custom_component.common import MockConfigEntry
 from pytest_homeassistant_custom_component.test_util.aiohttp import AiohttpClientMocker
 
@@ -27,16 +31,9 @@ from custom_components.wind_forecast_fi.const import (
 from custom_components.wind_forecast_fi.fingrid import FINGRID_DATA_URL
 from custom_components.wind_forecast_fi.fmi import FMI_FORECAST_URL
 
-_FINGRID_PAYLOAD = {
-    "data": [
-        {
-            "startTime": "2026-07-09T12:00:00.000Z",
-            "endTime": "2026-07-09T12:15:00.000Z",
-            "value": 900.0,
-        }
-    ]
-}
-_FMI_PAYLOAD = {"series": [{"data": [[1783594800000.0, 1.0]]}]}
+_START = datetime(2026, 7, 9, 12, tzinfo=UTC)
+_FINGRID_PAYLOAD = fingrid_payload(_START)
+_FMI_PAYLOAD = fmi_payload(_START)
 
 
 def _hub_with_all(hass: HomeAssistant) -> MockConfigEntry:
@@ -191,3 +188,30 @@ async def test_setup_survives_dead_source_with_no_cache(
     coordinator = next(iter(entry.runtime_data.sources.values()))
     assert coordinator.last_update_success is False
     assert coordinator.points == []
+
+
+async def test_sources_are_fetched_together_at_setup(hass: HomeAssistant) -> None:
+    """One after the other, two dead sources held up the start for a minute."""
+    both_started = asyncio.Event()
+    started: list[str] = []
+
+    async def fetch(coordinator) -> list:
+        started.append(coordinator.source_kind)
+        if len(started) == 2:
+            both_started.set()
+        async with asyncio.timeout(2):
+            await both_started.wait()
+        return []
+
+    entry = _hub_with_all(hass)
+    with (
+        patch(
+            "custom_components.wind_forecast_fi.coordinator.FingridCoordinator._async_fetch", fetch
+        ),
+        patch("custom_components.wind_forecast_fi.coordinator.FmiCoordinator._async_fetch", fetch),
+    ):
+        assert await hass.config_entries.async_setup(entry.entry_id)
+        await hass.async_block_till_done()
+
+    assert sorted(started) == ["fingrid", "fmi"]
+    assert both_started.is_set()

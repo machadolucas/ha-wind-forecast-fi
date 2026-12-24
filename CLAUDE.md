@@ -95,16 +95,22 @@ path unchanged.
   `async_config_entry_first_refresh()` (which raises `ConfigEntryNotReady`
   and would take the *whole hub* — including a healthy sibling source — down
   with it). One dead source with no cache just leaves its own entities
-  unavailable; it must never block the hub.
+  unavailable; it must never block the hub. The sources are fetched together,
+  or two dead ones hold up the start for a minute.
 - **On fetch failure** (`SourceCoordinator._async_update_data`): increment
-  the failure counter, update the repair issue, and — if any cached points
-  exist — log a warning and return them **unchanged** (the coordinator stays
-  "successful" as far as `DataUpdateCoordinator` is concerned). Only raise
-  `UpdateFailed` when there is truly nothing to serve.
+  the failure counter, update the repair issues, and — if any cached points
+  exist — log a warning (only the first in a row) and return them **unchanged**
+  (the coordinator stays "successful" as far as `DataUpdateCoordinator` is
+  concerned). Only raise `UpdateFailed` when there is truly nothing to serve.
+- **A reply is a success only when it covers the next day**
+  (`models.hours_ahead` ≥ `USEFUL_HOURS_AHEAD`). HTTP 200 proves nothing: an
+  empty list used to wipe the forecast, and a file nobody renews looked fresh.
+  Anything shorter counts as a failure; its points are still taken over when
+  they reach at least as far as the ones we hold.
 - **On fetch success**: reset the failure counter, set
   `last_successful_fetch = utcnow()`, trim points older than
   `RETENTION_PAST_HOURS` (`models.trim_past`), debounce-save to `Store`
-  (`SAVE_DELAY = 10s`), clear the repair issue.
+  (`SAVE_DELAY = 10s`), clear the repair issues.
 - **`stale`/`last_successful_fetch` are decoupled from HA's own
   `last_update_success`** — that's the entire point: a source that's
   currently failing but still serving cached points keeps
@@ -117,12 +123,11 @@ path unchanged.
 - **Entity availability** (`sensor.py`): `available` iff any cached point has
   `end > now` — deliberately *not* the inherited `CoordinatorEntity.available`
   for the same reason as above.
-- **Repair issue per source** (`_update_repair_issue`):
-  `ir.async_create_issue(…, f"source_stale_{subentry_id}", is_fixable=False,
-  severity=WARNING)` once failing for `stale_after_hours ×
-  STALE_REPAIR_FACTOR` (factor `3`) with `_failures > 0`; deleted as soon as
-  that's no longer true. Mirrors `LoadSchedulerCoordinator._update_price_issue`
-  in `ha-load-scheduler`.
+- **Repair issues per source** (`_update_repair_issues`), at most one open:
+  `source_stale_{subentry_id}` once `stale_after_hours × STALE_REPAIR_FACTOR`
+  (factor `3`) have passed without a success and `_failures > 0`;
+  `key_rejected_{subentry_id}` after `REJECTED_FETCHES` auth errors in a row.
+  Both are deleted as soon as that's no longer true.
 - **`CombinedCoordinator`** does no fetching (`update_interval=None`);
   `start()` subscribes to its source coordinator(s)'
   `async_add_listener(self.async_recompute)` and recomputes via

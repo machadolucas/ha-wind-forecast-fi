@@ -39,6 +39,7 @@ loading), so they import ``.coordinator`` normally at module level.
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
@@ -100,8 +101,8 @@ async def async_setup_entry(hass: HomeAssistant, entry: WindForecastConfigEntry)
 
     # Best-effort: async_refresh() (unlike async_config_entry_first_refresh())
     # never raises, so one dead source can't block hub setup or its siblings.
-    for coordinator in sources.values():
-        await coordinator.async_refresh()
+    # Together, because each one waits up to 30 s for a source that is down.
+    await asyncio.gather(*(coordinator.async_refresh() for coordinator in sources.values()))
 
     combined: dict[str, CombinedCoordinator] = {}
     for subentry_id, subentry in entry.subentries.items():

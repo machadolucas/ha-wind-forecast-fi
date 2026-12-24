@@ -43,8 +43,16 @@ STORAGE_VERSION = 1
 SAVE_DELAY = 10  # seconds — debounce Store writes
 RETENTION_PAST_HOURS = 12  # trim points whose bucket ended before now - this
 
+# ── What counts as a successful fetch ────────────────────────────────────────
+# A forecast that covers the next day. Fingrid normally reaches 72 h ahead and FMI
+# 60 h, so less means that a source answers but no longer renews its data.
+USEFUL_HOURS_AHEAD = 24
+
 # ── Repair issues ─────────────────────────────────────────────────────────────
 # A source's repair issue is raised once it has been failing for at least
 # stale_after_hours * STALE_REPAIR_FACTOR with no successful fetch.
 STALE_REPAIR_FACTOR = 3
 ISSUE_SOURCE_STALE = "source_stale"
+# Raised after this many fetches in a row were refused: a single one can be a hiccup.
+REJECTED_FETCHES = 2
+ISSUE_KEY_REJECTED = "key_rejected"

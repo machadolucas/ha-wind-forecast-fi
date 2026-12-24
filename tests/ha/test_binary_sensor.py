@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
-from datetime import timedelta
+from datetime import UTC, datetime, timedelta
 
 from homeassistant.config_entries import ConfigSubentryData
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers import entity_registry as er
 from homeassistant.util import dt as dt_util
+from payloads import fingrid_payload
 from pytest_homeassistant_custom_component.common import MockConfigEntry, async_fire_time_changed
 from pytest_homeassistant_custom_component.test_util.aiohttp import AiohttpClientMocker
 
@@ -20,15 +21,7 @@ from custom_components.wind_forecast_fi.const import (
 )
 from custom_components.wind_forecast_fi.fingrid import FINGRID_DATA_URL
 
-_FINGRID_PAYLOAD = {
-    "data": [
-        {
-            "startTime": "2026-07-09T12:00:00.000Z",
-            "endTime": "2026-07-09T12:15:00.000Z",
-            "value": 900.0,
-        }
-    ]
-}
+_FINGRID_PAYLOAD = fingrid_payload(datetime(2026, 7, 9, 10, tzinfo=UTC))
 
 
 def _entity_id(hass: HomeAssistant, subentry_id: str) -> str:

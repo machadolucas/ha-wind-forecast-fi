@@ -78,16 +78,17 @@ without re-entering every field.
 |---|---|---|---|
 | API key | Fingrid | — (required) | Rejected (401/403) → `invalid_api_key`; unreachable → `cannot_connect`. |
 | Update interval | Fingrid, FMI | 15 min | Floor 5 min — both sources refresh their own data on a similar cadence, so polling faster just wastes rate limit. |
-| Stale after | Fingrid, FMI | 2 h | Hours without a successful fetch before `stale` flips and the diagnostic binary sensor turns on. |
+| Stale after | Fingrid, FMI | 2 h | Hours without a successful fetch before `stale` flips and the diagnostic binary sensor turns on. A fetch is successful when its forecast covers the next day (see [below](#staleness--repair-issues)). |
 | Lookback window | Fingrid | 12 h | Hours of already-past buckets kept fetched/displayed, for dashboard context. |
 | Forecast horizon | Fingrid | 74 h | Hours ahead fetched (Fingrid typically publishes 36–74 h depending on the run). |
 | Primary source | Combined | — (required) | Which source's forecast wins on overlapping hours. Picked from the hub's existing Fingrid/FMI subentries. |
 | Secondary source | Combined | — (optional) | Only fills hours the primary doesn't cover. |
 | Fill gaps from secondary | Combined | on | Off → clean passthrough of the primary only. |
 
-A repair issue (`source_stale_<subentry_id>`) is raised once a source has been
-failing for `stale_after_hours × 3` with no successful fetch, and clears
-automatically on the next successful fetch.
+A repair issue (`source_stale_<subentry_id>`) is raised once a source has gone
+`stale_after_hours × 3` without a successful fetch, and clears automatically on
+the next one. A refused API key gets its own (`key_rejected_<subentry_id>`)
+after two attempts.
 
 ## Entities
 
@@ -111,7 +112,7 @@ different IDs.
   consumers that read long-term statistics (e.g. `ha-load-need-predictor`)
   need no changes there.
 - **`sensor.<source>_wind_forecast_next_24_h`** — state = average MW over the
-  next 24 h; attributes `min` / `min_time` / `max` / `max_time` (the extreme
+  next 24 h, weighted by the length of each bucket; attributes `min` / `min_time` / `max` / `max_time` (the extreme
   value and when it occurs in that window). Kept as attributes on this one
   sensor rather than four separate entities, to avoid entity sprawl.
 - **`binary_sensor.<source>_forecast_data_stale`** — `device_class: problem`,
@@ -168,6 +169,13 @@ Two independent signals, both driven by `last_successful_fetch` rather than
 HA's own `last_update_success` (which the never-go-empty contract keeps
 `True` across a transient failure as long as cached points still exist):
 
+**What counts as a successful fetch:** the reply holds a forecast that reaches at
+least 24 h ahead (half the forecast horizon, if you ask for less than 48 h).
+Fingrid normally reaches 72 h and FMI 60 h. A source that answers with an empty
+list, or with the same old file every time, therefore becomes stale like one that
+is down. A reply that reaches less far than the forecast already held is not
+taken over.
+
 - **`stale` attribute / binary sensor** — flips as soon as
   `now - last_successful_fetch > stale_after_hours`. A source with *no*
   successful fetch yet is always stale. This is meant to be glanceable on a
@@ -176,8 +184,14 @@ HA's own `last_update_success` (which the never-go-empty contract keeps
   raised only once a source has been failing for `stale_after_hours ×
   STALE_REPAIR_FACTOR` (factor is `3`, so 6 h at the default 2 h threshold)
   *and* has recorded at least one failure. This wider margin avoids paging you
-  over a single missed poll while still catching a genuinely dead key/endpoint.
+  over a single missed poll while still catching a genuinely dead endpoint.
   Deletes itself on the next successful fetch.
+- **Repair issue** (`key_rejected_<subentry_id>`) — Fingrid refused the API key
+  twice in a row (401/403). It replaces the one above, so one cause gives one
+  notice.
+
+The log gets one warning when a source stops delivering and one line when it is
+back, not one per poll.
 
 ## Dashboard card
 

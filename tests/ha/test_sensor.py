@@ -7,7 +7,7 @@ then assertions read straight off ``hass.states``.
 
 from __future__ import annotations
 
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from types import MappingProxyType
 
 from homeassistant.config_entries import ConfigSubentry, ConfigSubentryData
@@ -16,6 +16,7 @@ from homeassistant.core import HomeAssistant
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.storage import Store
+from payloads import fingrid_payload
 from pytest_homeassistant_custom_component.common import MockConfigEntry
 from pytest_homeassistant_custom_component.test_util.aiohttp import AiohttpClientMocker
 
@@ -103,17 +104,21 @@ async def test_main_sensor_state_and_canonical_attributes(
 ) -> None:
     freezer.move_to("2026-07-09T12:05:00+00:00")
     entry = _fingrid_entry(hass)
-    aioclient_mock.get(FINGRID_DATA_URL, json=_FINGRID_TWO_BUCKETS)
+    start = datetime(2026, 7, 9, 12, 0, tzinfo=UTC)
+    later = fingrid_payload(start + timedelta(minutes=30), hours=30, value=700.0)
+    payload = {"data": later["data"] + _FINGRID_TWO_BUCKETS["data"]}
+    aioclient_mock.get(FINGRID_DATA_URL, json=payload)
     subentry_id = await _setup(entry, hass)
 
     state = hass.states.get(_entity_id(hass, "sensor", subentry_id, "forecast"))
     assert state is not None
     assert float(state.state) == 900.0  # inside the 12:00-12:15 bucket
 
-    start0 = datetime(2026, 7, 9, 12, 0, tzinfo=UTC).isoformat()
+    start0 = start.isoformat()
     end0 = datetime(2026, 7, 9, 12, 15, tzinfo=UTC).isoformat()
     end1 = datetime(2026, 7, 9, 12, 30, tzinfo=UTC).isoformat()
-    assert state.attributes["forecast"] == [
+    assert len(state.attributes["forecast"]) == 2 + 30 * 4
+    assert state.attributes["forecast"][:2] == [
         {"start": start0, "end": end0, "value": 900.0},
         {"start": end0, "end": end1, "value": 950.0},
     ]
@@ -122,7 +127,7 @@ async def test_main_sensor_state_and_canonical_attributes(
     assert state.attributes["stale"] is False
     assert state.attributes["last_successful_fetch"] is not None
     assert state.attributes["horizon_start"] == start0
-    assert state.attributes["horizon_end"] == end1
+    assert state.attributes["horizon_end"] == (start + timedelta(hours=30, minutes=30)).isoformat()
 
 
 def test_forecast_attribute_is_unrecorded() -> None:
