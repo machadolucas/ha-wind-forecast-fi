@@ -107,7 +107,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: WindForecastConfigEntry)
     for subentry_id, subentry in entry.subentries.items():
         if subentry.subentry_type != SUBENTRY_TYPE_COMBINED:
             continue
-        primary = sources.get(subentry.data.get(CONF_PRIMARY))
+        primary = sources.get(subentry.data.get(CONF_PRIMARY, ""))
         if primary is None:
             _LOGGER.warning(
                 "Combined subentry %s has no valid primary source configured; skipping",
@@ -135,10 +135,10 @@ async def async_unload_entry(hass: HomeAssistant, entry: WindForecastConfigEntry
     unload_ok = await hass.config_entries.async_unload_platforms(entry, PLATFORMS)
     runtime: RuntimeData | None = getattr(entry, "runtime_data", None)
     if runtime is not None:
-        for coordinator in runtime.combined.values():
-            await coordinator.async_shutdown()
-        for coordinator in runtime.sources.values():
-            await coordinator.async_shutdown()
+        for combined in runtime.combined.values():
+            await combined.async_shutdown()
+        for source in runtime.sources.values():
+            await source.async_shutdown()
     return unload_ok
 
 

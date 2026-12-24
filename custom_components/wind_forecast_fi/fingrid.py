@@ -61,7 +61,7 @@ def parse_fingrid_response(payload: dict) -> list[ForecastPoint]:
                     value_mw=float(row["value"]),
                 )
             )
-        except (KeyError, TypeError, ValueError):
+        except KeyError, TypeError, ValueError:
             continue
 
     points.sort(key=lambda p: p.start)

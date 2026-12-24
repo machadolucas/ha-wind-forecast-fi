@@ -56,7 +56,7 @@ def parse_fmi_response(payload: dict) -> list[ForecastPoint]:
         try:
             start = _epoch_ms_to_dt(float(epoch_ms))
             value_mw = float(value_gw) * 1000
-        except (TypeError, ValueError):
+        except TypeError, ValueError:
             continue
         parsed.append((start, value_mw))
 
@@ -66,7 +66,9 @@ def parse_fmi_response(payload: dict) -> list[ForecastPoint]:
 
     starts = [p[0] for p in parsed]
     gaps = [b - a for a, b in zip(starts, starts[1:], strict=False) if b > a]
-    typical_step = median(gaps) if gaps else _FALLBACK_STEP
+    typical_step = (
+        timedelta(seconds=median(gap.total_seconds() for gap in gaps)) if gaps else _FALLBACK_STEP
+    )
 
     points: list[ForecastPoint] = []
     for i, (start, value_mw) in enumerate(parsed):

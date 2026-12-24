@@ -6,8 +6,10 @@ Working notes for AI agents and future-me. Read this before changing code.
 (run them — see Dev workflow). Built incrementally per the approved plan at
 `~/.claude/plans/in-home-assistant-i-composed-newell.md` (the *why*; this file
 is the *how*). The locked test environment uses Python 3.14.10 and
-HA 2026.11.1; the runtime minimum remains in `hacs.json`. See the README
-for the temporary test-plugin compatibility boundary.
+HA 2026.12.3. CI also tests the oldest supported release (`hacs.json`) on every
+push and the newest one every Monday. A test fails when Core announces in the log
+that something used here will be removed. See the README for the temporary
+test-plugin compatibility boundary.
 
 ## What this is
 

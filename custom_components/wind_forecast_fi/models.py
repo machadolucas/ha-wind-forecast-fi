@@ -156,6 +156,6 @@ def points_from_storage(raw: list[dict]) -> list[ForecastPoint]:
                     value_mw=float(row["value_mw"]),
                 )
             )
-        except (KeyError, TypeError, ValueError):
+        except KeyError, TypeError, ValueError:
             continue
     return points

@@ -20,7 +20,7 @@ from .coordinator import CombinedCoordinator, SourceCoordinator
 ForecastCoordinator = SourceCoordinator | CombinedCoordinator
 
 
-class WindForecastEntity(CoordinatorEntity):
+class WindForecastEntity(CoordinatorEntity[ForecastCoordinator]):
     """Base entity for one source/combined subentry (= one device)."""
 
     _attr_has_entity_name = True

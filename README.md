@@ -395,32 +395,27 @@ Home Assistant 2026.3 and newer use the bundled icon in
 [`custom_components/wind_forecast_fi/brand/`](custom_components/wind_forecast_fi/brand/).
 The package contains 256 px and 512 px PNGs; the high-resolution original is
 [`brands/icon-master.png`](brands/icon-master.png). Existing files under
-`brands/` are retained as legacy artwork. This cosmetic update leaves the
-integration's minimum Home Assistant version unchanged.
+`brands/` are retained as legacy artwork.
 
 ## Development
 
-The locked development environment targets CPython 3.14.10 and the installed
-Home Assistant 2026.11.1. The integration's runtime minimum in `hacs.json` and
-its Python 3.13 lint target are unchanged. HA owns its runtime libraries.
+The locked development environment uses Python 3.14.10 and Home Assistant
+2026.12.3, selected by a uv override because the latest test plugin, 0.13.375,
+still pins 2026.10.4. The oldest supported release is in `hacs.json`, and CI
+tests it too.
 
-The latest test plugin, 0.13.375, still pins HA 2026.10.4. The only uv override
-is Home Assistant 2026.11.1. Root conftest imports HA before the plugin to
-install its httpx2 aliases, and supplies the plugin's removed logger helper
-with a stub that raises if called. No HA runtime APIs are replaced. When HA
-and the plugin are absent, pure tests still run without importing them. Remove
-these import adapters and the override when a compatible plugin is published.
-
+Root conftest imports HA before the plugin to install its httpx2 aliases, and
+supplies the plugin's removed logger helper with a stub that raises if called. No
+HA runtime APIs are replaced. When HA and the plugin are absent, pure tests still
+run without importing them. Remove these import adapters and the override when a
+compatible plugin is published.
 
 ```bash
 uv sync --locked
 uv run pytest
-uv run ruff check . && uv run ruff format --check .
+uv run ruff check . && uv run ruff format --check . && uv run mypy
+tools/test_core.sh 2026.11.0   # any other release, or "latest"
 ```
-
-Validation on 2026-11-14: 76 full-suite tests passed with 96.27% coverage;
-33 pure tests also passed in an environment without Home Assistant. Ruff lint
-and formatting passed. Runtime files and installed v1.0.1 are unchanged.
 
 The forecast model and both source parsers
 ([`models.py`](custom_components/wind_forecast_fi/models.py),
