@@ -174,21 +174,19 @@ least 24 h ahead (half the forecast horizon, if you ask for less than 48 h).
 Fingrid normally reaches 72 h and FMI 60 h. A source that answers with an empty
 list, or with the same old file every time, therefore becomes stale like one that
 is down. A reply that reaches less far than the forecast already held is not
-taken over.
+taken over unless it reaches the success threshold.
 
 - **`stale` attribute / binary sensor** — flips as soon as
   `now - last_successful_fetch > stale_after_hours`. A source with *no*
   successful fetch yet is always stale. This is meant to be glanceable on a
   dashboard.
 - **Repair issue** (`source_stale_<subentry_id>`) — a step up in severity:
-  raised only once a source has been failing for `stale_after_hours ×
-  STALE_REPAIR_FACTOR` (factor is `3`, so 6 h at the default 2 h threshold)
-  *and* has recorded at least one failure. This wider margin avoids paging you
-  over a single missed poll while still catching a genuinely dead endpoint.
-  Deletes itself on the next successful fetch.
+  raised after a failure when the source has never fetched successfully or
+  its latest success is older than `stale_after_hours × STALE_REPAIR_FACTOR`
+  (six hours with the default settings). Clears on the next successful fetch.
 - **Repair issue** (`key_rejected_<subentry_id>`) — Fingrid refused the API key
-  twice in a row (401/403). It replaces the one above, so one cause gives one
-  notice.
+  twice (401/403) since the last completed response. This notice takes
+  precedence over the stale-source repair.
 
 The log gets one warning when a source stops delivering and one line when it is
 back, not one per poll.
@@ -437,8 +435,7 @@ The forecast model and both source parsers
 [`fmi.py`](custom_components/wind_forecast_fi/fmi.py)) have **no Home
 Assistant dependency** and are tested in isolation.
 
-See [`CLAUDE.md`](CLAUDE.md) for the architecture and the never-go-empty /
-canonical-schema contracts.
+See the [forecast contracts](docs/architecture.md) and [contributor guide](AGENTS.md).
 
 ## License
 

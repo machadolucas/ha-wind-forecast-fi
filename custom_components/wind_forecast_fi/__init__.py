@@ -24,17 +24,10 @@ was actually removed (as opposed to renamed/edited) would need extra state
 tracking that isn't justified by an orphaned few-KB cache file; it's simply
 never read again after its subentry is gone.
 
-Note: ``.coordinator`` (and transitively ``.fingrid``/``.fmi``) is imported
-*inside* ``async_setup_entry`` rather than at module level. ``fingrid.py`` and
-``fmi.py`` have their own pure unit tests that load them directly under their
-real dotted module name (needed to resolve their internal ``from .models
-import ...``), which requires executing this package's ``__init__.py`` first.
-A top-level import here of ``.coordinator`` (which itself imports
-``.fingrid``/``.fmi``) would make that a circular import — deferring it keeps
-those modules loadable standalone, with only ``pytest`` and no Home Assistant.
-``entity.py``/``sensor.py``/``binary_sensor.py``/``diagnostics.py`` don't have
-that constraint (HA imports them lazily, well after this module has finished
-loading), so they import ``.coordinator`` normally at module level.
+The coordinator imports run within ``async_setup_entry``. Standalone parser
+tests import Fingrid and FMI through an isolated package, so they can resolve
+relative imports without running this initializer or loading Home Assistant.
+See ``docs/architecture.md`` for the data contracts and test split.
 """
 
 from __future__ import annotations

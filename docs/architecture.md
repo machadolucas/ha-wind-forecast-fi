@@ -1,25 +1,13 @@
-# CLAUDE.md — Wind Forecast Finland
+# Wind forecast architecture and data contracts
 
-Working notes for AI agents and future-me. Read this before changing code.
-
-**Status (beta):** all features below are implemented and covered by tests
-(run them — see Dev workflow). Built incrementally per the approved plan at
-`~/.claude/plans/in-home-assistant-i-composed-newell.md` (the *why*; this file
-is the *how*). The locked test environment uses Python 3.14.10 and
-HA 2026.12.3. CI also tests the oldest supported release (`hacs.json`) on every
-push and the newest one every Monday. A test fails when Core announces in the log
-that something used here will be removed. See the README for the temporary
-test-plugin compatibility boundary.
+See [AGENTS.md](../AGENTS.md) for development and release checks.
 
 ## What this is
 
 A Home Assistant custom integration (`wind_forecast_fi`) that publishes
 Finland wind-power generation forecasts from Fingrid dataset 245 and the FMI
 public CDN feed, plus an optional combined/gap-filled view, as cached,
-never-go-empty entities in one canonical MW schema. It replaces two REST
-template sensors (`sensor.finland_wind_forecast_average{,_fmi}`) that had no
-cache, mislabelled units, and two different attribute shapes. The main
-consumer is [`ha-load-need-predictor`](https://github.com/machadolucas/ha-load-need-predictor)
+never-go-empty entities in one canonical MW schema. The main consumer is [`ha-load-need-predictor`](https://github.com/machadolucas/ha-load-need-predictor)
 (`forecast_source.py:async_wind_series_gw`); `ha-load-scheduler` never touches
 wind directly.
 
@@ -30,9 +18,7 @@ wind directly.
 - **One `ConfigSubentry` per source** (`fingrid`, `fmi`) plus an optional
   `combined` subentry that merges them. Each subentry type is a singleton
   within the hub and shares one `init` step between add and reconfigure
-  (`_clean()` + `suggested_value` prefill — the sibling pattern). The
-  `ConfigSubentry` API is relatively new; the `homeassistant` floor in
-  `hacs.json` tracks it.
+  (`_clean()` + `suggested_value` prefill — the sibling pattern). The supported Core floor is in `hacs.json`.
 - **One device per subentry** (`DeviceInfo(identifiers={(DOMAIN,
   subentry_id)}, entry_type=SERVICE)`), named after the subentry's title
   (`Fingrid` / `FMI` / `Combined` by default) — `entity.py`'s
@@ -57,7 +43,7 @@ wind directly.
 
 *`fingrid.py`/`fmi.py` import `aiohttp` but never `homeassistant` — they're
 HA-free by the same convention as the pure modules, just not loaded via the
-fully-standalone `importlib` trick `models.py` uses (see Dev workflow below).
+fully-standalone `importlib` trick `models.py` uses (see the test split below).
 
 ## Canonical schema contract (read before touching `models.to_attributes`)
 
@@ -102,15 +88,15 @@ path unchanged.
   exist — log a warning (only the first in a row) and return them **unchanged**
   (the coordinator stays "successful" as far as `DataUpdateCoordinator` is
   concerned). Only raise `UpdateFailed` when there is truly nothing to serve.
-- **A reply is a success only when it covers the next day**
-  (`models.hours_ahead` ≥ `USEFUL_HOURS_AHEAD`). HTTP 200 proves nothing: an
-  empty list used to wipe the forecast, and a file nobody renews looked fresh.
-  Anything shorter counts as a failure; its points are still taken over when
-  they reach at least as far as the ones we hold.
-- **On fetch success**: reset the failure counter, set
-  `last_successful_fetch = utcnow()`, trim points older than
-  `RETENTION_PAST_HOURS` (`models.trim_past`), debounce-save to `Store`
-  (`SAVE_DELAY = 10s`), clear the repair issues.
+- **A reply succeeds once its final interval reaches the useful horizon.**
+  The default is `USEFUL_HOURS_AHEAD` (24 h). Fingrid uses the lower of that
+  and half its configured fetch horizon. A shorter reply counts as a failure,
+  but usable points that reach at least as far as the existing cache still
+  replace it. Empty or expired replies cannot wipe the cache.
+- **On fetch success**: reset failures, set `last_successful_fetch = utcnow()`
+  and clear the repair issues. Any replacement snapshot trims older points
+  using `RETENTION_PAST_HOURS` and debounce-saves to Store (`SAVE_DELAY = 10s`).
+  A short replacement keeps the old success timestamp.
 - **`stale`/`last_successful_fetch` are decoupled from HA's own
   `last_update_success`** — that's the entire point: a source that's
   currently failing but still serving cached points keeps
@@ -124,10 +110,11 @@ path unchanged.
   `end > now` — deliberately *not* the inherited `CoordinatorEntity.available`
   for the same reason as above.
 - **Repair issues per source** (`_update_repair_issues`), at most one open:
-  `source_stale_{subentry_id}` once `stale_after_hours × STALE_REPAIR_FACTOR`
-  (factor `3`) have passed without a success and `_failures > 0`;
-  `key_rejected_{subentry_id}` after `REJECTED_FETCHES` auth errors in a row.
-  Both are deleted as soon as that's no longer true.
+  `source_stale_{subentry_id}` after a failed fetch with no successful fetch
+  yet, or when the most recent success is older than `stale_after_hours ×
+  STALE_REPAIR_FACTOR` (factor `3`) and a failure has occurred.
+  `key_rejected_{subentry_id}` takes precedence after `REJECTED_FETCHES`
+  authorization errors. A completed response resets the key rejection count.
 - **`CombinedCoordinator`** does no fetching (`update_interval=None`);
   `start()` subscribes to its source coordinator(s)'
   `async_add_listener(self.async_recompute)` and recomputes via
@@ -154,64 +141,6 @@ path unchanged.
   there without executing the HA-bound `__init__.py` or replacing real integration
   modules used by the HA suite. `test_models.py` loads its dependency-free module
   directly as `wf_models`.
-- `__init__.py`'s own docstring explains the mirror-image constraint on the
-  *production* side: `.coordinator` (which imports `.fingrid`/`.fmi`) is
-  imported lazily *inside* `async_setup_entry`, not at module level, so that
-  importing `fingrid.py`/`fmi.py` standalone in tests never has to resolve a
-  circular import back through the package `__init__.py`.
-
-## Dev workflow
-
-```bash
-uv sync --locked
-uv run pytest --cov=custom_components/wind_forecast_fi --cov-fail-under=90
-uv run ruff check . && uv run ruff format --check .
-```
-
-CI (`.github/workflows/test.yaml` + `validate.yaml`) runs the same pytest/ruff
-gate plus `hassfest` and `hacs/action`. Both are tracked in git (the push
-token here has `workflow` scope, unlike the sibling repos where the CI files
-are git-ignored) — check `gh run list --repo machadolucas/ha-wind-forecast-fi`
-after every push.
-
-## Releasing a version
-
-A release is the **version bump + commit on `main` + push + a GitHub
-release** — all four. HACS reads the version from `manifest.json` **and**
-picks up GitHub releases, so both must move together.
-
-1. Bump `"version"` in `custom_components/wind_forecast_fi/manifest.json`
-   (SemVer: **minor** for a feature, **patch** for a fix/tweak).
-2. Commit **directly to `main`** (every prior release is a direct main
-   commit, not a PR/branch). Message convention: `vX.Y.Z: short description`.
-3. `git push origin main`.
-4. `gh release create vX.Y.Z --title "vX.Y.Z — short human description"
-   --generate-notes` — the **GitHub release creates the tag**; there is no
-   separate `git tag` step.
-
-Gotcha: local `git tag` lags behind because release tags are created
-server-side by `gh release create` and never fetched. **Use `gh release list`
-to see the real latest version, not `git tag`.**
-
-## Conventions
-
-- Comment the *why*, not the *what*; match the density in `coordinator.py`
-  and `models.py`.
-- New forecast-model behaviour (a new stat, a new merge rule) goes into
-  `models.py` as a tested pure function first, then gets wired into the
-  coordinator/sensor.
-- Don't commit secrets; the Fingrid API key lives in the config subentry
-  (redacted in diagnostics via `async_redact_data`) and runtime cache lives in
-  `.storage/` (both covered by HA backups).
-- `strings.json` and `translations/en.json` must stay byte-identical — update
-  both in the same commit. hassfest also rejects URLs inside translation
-  strings (`error`/`data_description` text) — link out via plain prose
-  ("Fingrid's open data portal") instead of a bare `https://…` in the string,
-  and put clickable links only in the README.
-- `_unrecorded_attributes = frozenset({"forecast"})` on `WindForecastSensor`
-  — any *other* future bulky attribute added to a sensor needs the same
-  treatment; don't let the recorder DB absorb per-bucket lists.
-
 ## Consumer contract note
 
 [`ha-load-need-predictor`](https://github.com/machadolucas/ha-load-need-predictor)
@@ -222,17 +151,3 @@ legacy REST sensors) it falls back to the old `series[0].data` `[epoch_ms,
 GW]` reader. Any change to `to_attributes`'s shape is a breaking change for
 that fallback-free path — bump both repos together and check that reader
 before renaming/removing `forecast`'s keys.
-
-## Branding / icon
-
-Home Assistant 2026.3 and newer load the bundled integration icon from
-`custom_components/wind_forecast_fi/brand/icon.png` (256 × 256) and
-`icon@2x.png` (512 × 512). The high-resolution artwork is kept at
-`brands/icon-master.png`; `brands/icon.svg` remains as legacy artwork.
-The root `brands/` directory is not the integration's runtime asset location.
-
-Local branding requires no submission to `home-assistant/brands` and no
-manifest icon override. Older Home Assistant versions retain their existing
-icon fallback; this cosmetic update does not raise the supported HA minimum
-in `hacs.json`. The current HACS brand validator accepts the bundled
-`brand/icon.png`, so the validation workflow no longer ignores `brands`.
